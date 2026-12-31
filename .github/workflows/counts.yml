@@ -1,0 +1,79 @@
+name: Rebuild the counts
+
+on:
+  schedule:
+    - cron: '23 6 5 * *' # the 5th of every month; build/due.py decides whether a rebuild is due, about every three months
+  workflow_dispatch: # the "Run workflow" button
+    inputs:
+      force:
+        description: Rebuild even when it is not due yet
+        type: boolean
+        default: false
+  push:
+    branches: [main, 'claude/**'] # on other branches than main it is a test: nothing is published
+    paths: ['build/**', '.github/workflows/counts.yml']
+
+permissions:
+  contents: write # to publish the release and to note the check
+
+defaults:
+  run:
+    shell: bash # stops at the first error, also inside a pipe
+
+concurrency:
+  group: counts-${{ github.ref }}
+
+jobs:
+  counts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      GH_TOKEN: ${{ github.token }}
+      LIVE: ${{ github.ref == 'refs/heads/main' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: build/go.mod
+          cache-dependency-path: build/go.sum
+      - run: pip install numpy==2.5.3
+
+      - name: Is a rebuild due?
+        id: ask
+        run: |
+          mkdir -p /tmp/before /tmp/work /tmp/out
+          if gh release view --json tagName > /dev/null 2>&1; then gh release download --pattern latest.json --dir /tmp/before; fi
+          if [ "$LIVE" != true ] || [ "$FORCE" = true ]; then echo due=true; else python3 build/due.py /tmp/before/latest.json; fi | tee -a "$GITHUB_OUTPUT"
+        env:
+          FORCE: ${{ inputs.force }}
+
+      - name: Test the packing
+        run: cd build && python3 -m unittest test_pack
+
+      - name: Read iNaturalist's open data
+        if: steps.ask.outputs.due == 'true'
+        run: |
+          cd build && go build -o /tmp/reader . && /tmp/reader /tmp/work
+          ls -l /tmp/work; df -h /tmp
+
+      - name: Pack and check
+        if: steps.ask.outputs.due == 'true'
+        run: |
+          /usr/bin/time -v python3 build/pack.py /tmp/work /tmp/out
+          if [ "$LIVE" = true ] && [ -f /tmp/before/latest.json ]; then python3 build/check.py /tmp/out /tmp/before/latest.json; else python3 build/check.py /tmp/out; fi
+
+      - name: Publish
+        if: steps.ask.outputs.due == 'true' && env.LIVE == 'true'
+        run: |
+          day=$(python3 -c "import json; print(json.load(open('/tmp/out/latest.json'))['date'])")
+          gh release create "counts-$day" /tmp/out/insect-months.bin /tmp/out/latest.json --latest --title "Insect counts, $day" \
+            --notes "Confirmed insect records from the iNaturalist open data of $day, counted by species, month and squares of about 5 km."
+
+      # GitHub switches off the schedule of a public repository after 60 days without activity, so every scheduled check leaves a line.
+      - name: Note the check
+        if: always() && env.LIVE == 'true' && github.event_name == 'schedule'
+        run: |
+          echo "$(date -u +%F): rebuild due: ${{ steps.ask.outputs.due || 'unknown' }}, job: ${{ job.status }}" >> checks.txt
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add checks.txt && git commit -m 'Note the monthly check' && git push
